@@ -1,3 +1,3 @@
 # swiftserve
 
-High-performance LLM Inference Server using vLLM"
+High-performance LLM Inference Server using vLLM
