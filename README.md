@@ -41,14 +41,16 @@ The model (about 3 GB) downloads automatically on first run.
 Tested on a Kaggle GPU (Qwen2.5-1.5B, float16):
 
 - Single request, 53 tokens: 2.9 s
-- 10 concurrent users, 30 tokens each: 0 errors, 24.3 s total
-- Throughput under load: about 12.5 tokens/sec
+- 10 concurrent users, 30 tokens each: 0 errors, 3.6 s total (was 24.3 s before batching)
+- 20 concurrent users, 30 tokens each: 0 errors, 4.6 s total
+- Throughput under load: about 130 tokens/sec (was about 12.5 before batching)
 
 ## Known limitation
 
-Requests are currently processed one at a time, so concurrent users
-queue up instead of sharing the GPU. Continuous batching is the next
-milestone.
+The /generate endpoint batches concurrent requests (up to 16 per batch),
+but streaming and the OpenAI-compatible endpoint still run one request
+at a time. Batches also wait for the slowest request to finish.
+Continuous batching is the next milestone.
 
 ## Roadmap
 

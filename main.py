@@ -20,7 +20,7 @@ def batch_worker():
     while True:
         batch = [batch_queue.get()]
         deadline = time.time() + 0.05
-        while len(batch) < 8:
+        while len(batch) < 16:
             wait = deadline - time.time()
             if wait <= 0:
                 break
