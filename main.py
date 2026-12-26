@@ -207,13 +207,15 @@ def openai_chat(req: OpenAIRequest):
                 yield "data: " + json.dumps(data) + "\n\n"
             yield "data: [DONE]\n\n"
         return StreamingResponse(gen(), media_type="text/event-stream")
-    output = model.generate(**inputs, max_new_tokens=req.max_tokens)
-    reply = tokenizer.decode(output[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+    item = {"text": text, "max_tokens": req.max_tokens, "event": threading.Event(), "result": None}
+    batch_queue.put(item)
+    item["event"].wait()
+    reply = item["result"]
     return {
         "id": "chatcmpl-swiftserve",
         "object": "chat.completion",
         "model": req.model,
         "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": int(inputs["input_ids"].shape[1]),
-                  "completion_tokens": int(output.shape[1] - inputs["input_ids"].shape[1])},
+                  "completion_tokens": len(tokenizer(reply)["input_ids"])},
     }
