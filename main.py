@@ -1,4 +1,4 @@
-import torch, threading
+import torch, threading, queue, time
 from typing import List
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse, HTMLResponse
@@ -7,9 +7,44 @@ from transformers import AutoTokenizer, AutoModelForCausalLM, TextIteratorStream
 
 model_name = "Qwen/Qwen2.5-1.5B-Instruct"
 tokenizer = AutoTokenizer.from_pretrained(model_name)
+tokenizer.padding_side = "left"
+if tokenizer.pad_token is None:
+    tokenizer.pad_token = tokenizer.eos_token
 model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=torch.float16, device_map="auto")
 
 app = FastAPI()
+
+batch_queue = queue.Queue()
+
+def batch_worker():
+    while True:
+        batch = [batch_queue.get()]
+        deadline = time.time() + 0.05
+        while len(batch) < 8:
+            wait = deadline - time.time()
+            if wait <= 0:
+                break
+            try:
+                batch.append(batch_queue.get(timeout=wait))
+            except queue.Empty:
+                break
+        try:
+            texts = [x["text"] for x in batch]
+            inputs = tokenizer(texts, return_tensors="pt", padding=True).to(model.device)
+            output = model.generate(**inputs, max_new_tokens=max(x["max_tokens"] for x in batch))
+            start = inputs["input_ids"].shape[1]
+            for i, item in enumerate(batch):
+                tokens = output[i][start:start + item["max_tokens"]]
+                item["result"] = tokenizer.decode(tokens, skip_special_tokens=True)
+        except Exception as e:
+            for item in batch:
+                item["result"] = f"Error: {e}"
+        finally:
+            for item in batch:
+                item["event"].set()
+
+threading.Thread(target=batch_worker, daemon=True).start()
+
 
 SYSTEM = """Your name is Swift. You are the AI assistant of SwiftServe.
 Shadow is only your nickname. Only mention Shadow if asked your nickname or what to call you.
@@ -42,10 +77,10 @@ def stream_reply(messages, max_tokens):
 def generate(req: Request):
     messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": req.prompt}]
     text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    inputs = tokenizer(text, return_tensors="pt").to(model.device)
-    output = model.generate(**inputs, max_new_tokens=req.max_tokens)
-    reply = tokenizer.decode(output[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
-    return {"response": reply}
+    item = {"text": text, "max_tokens": req.max_tokens, "event": threading.Event(), "result": None}
+    batch_queue.put(item)
+    item["event"].wait()
+    return {"response": item["result"]}
 
 @app.post("/generate/stream")
 def generate_stream(req: Request):
