@@ -92,7 +92,7 @@ async function send(){
   let row=document.createElement('div'); row.className='row';
   row.innerHTML='<div class="avatar">⚡</div><div class="msg ai typing"><span></span><span></span><span></span></div>';
   chat.appendChild(row); chat.scrollTop=chat.scrollHeight;
-  let r=await fetch('/chat/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({messages:history,max_tokens:150})});
+  let r=await fetch('/chat/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({messages:history,max_tokens:500})});
   let reader=r.body.getReader(), dec=new TextDecoder(), full='';
   let bubble=row.querySelector('.msg'); bubble.classList.remove('typing'); bubble.innerHTML='';
   while(true){ let {done,value}=await reader.read(); if(done)break;
@@ -105,3 +105,80 @@ async function send(){
 @app.get("/chat", response_class=HTMLResponse)
 def chat_page():
     return html
+# === SwiftServe metrics + OpenAI API ===
+import time, json
+from fastapi import Request as FastRequest
+
+START_TIME = time.time()
+METRICS = {"total_requests": 0, "by_path": {}}
+
+@app.middleware("http")
+async def count_requests(request: FastRequest, call_next):
+    response = await call_next(request)
+    if request.url.path not in ("/metrics", "/dashboard"):
+        METRICS["total_requests"] += 1
+        p = request.url.path
+        METRICS["by_path"][p] = METRICS["by_path"].get(p, 0) + 1
+    return response
+
+@app.get("/metrics")
+def metrics():
+    gpu = {}
+    if torch.cuda.is_available():
+        gpu = {
+            "name": torch.cuda.get_device_name(0),
+            "memory_used_gb": round(torch.cuda.memory_allocated() / 1e9, 2),
+            "memory_total_gb": round(torch.cuda.get_device_properties(0).total_memory / 1e9, 2),
+        }
+    return {
+        "uptime_seconds": round(time.time() - START_TIME),
+        "total_requests": METRICS["total_requests"],
+        "by_path": METRICS["by_path"],
+        "model": model_name,
+        "gpu": gpu,
+    }
+
+@app.get("/dashboard", response_class=HTMLResponse)
+def dashboard():
+    return """<html><head><meta name='viewport' content='width=device-width, initial-scale=1'>
+    <style>body{font-family:sans-serif;background:#0f0f12;color:#eee;padding:20px}
+    pre{background:#17171c;padding:16px;border-radius:12px;font-size:15px;overflow:auto}</style></head>
+    <body><h2>SwiftServe Dashboard</h2><pre id='m'>Loading...</pre>
+    <script>
+    async function load(){ let r = await fetch('/metrics'); let d = await r.json();
+      document.getElementById('m').textContent = JSON.stringify(d, null, 2); }
+    load(); setInterval(load, 2000);
+    </script></body></html>"""
+
+class OpenAIRequest(BaseModel):
+    model: str = "swiftserve"
+    messages: List[dict]
+    max_tokens: int = 150
+    stream: bool = False
+
+@app.post("/v1/chat/completions")
+def openai_chat(req: OpenAIRequest):
+    messages = req.messages
+    if not messages or messages[0].get("role") != "system":
+        messages = [{"role": "system", "content": SYSTEM}] + messages
+    text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    inputs = tokenizer(text, return_tensors="pt").to(model.device)
+    if req.stream:
+        streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
+        threading.Thread(target=model.generate, kwargs={**inputs, "max_new_tokens": req.max_tokens, "streamer": streamer}).start()
+        def gen():
+            for chunk in streamer:
+                data = {"choices": [{"delta": {"content": chunk}}]}
+                yield "data: " + json.dumps(data) + "\n\n"
+            yield "data: [DONE]\n\n"
+        return StreamingResponse(gen(), media_type="text/event-stream")
+    output = model.generate(**inputs, max_new_tokens=req.max_tokens)
+    reply = tokenizer.decode(output[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+    return {
+        "id": "chatcmpl-swiftserve",
+        "object": "chat.completion",
+        "model": req.model,
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": int(inputs["input_ids"].shape[1]),
+                  "completion_tokens": int(output.shape[1] - inputs["input_ids"].shape[1])},
+    }
