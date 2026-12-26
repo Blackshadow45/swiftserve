@@ -16,6 +16,15 @@ app = FastAPI()
 
 batch_queue = queue.Queue()
 
+def sample_next(logits):
+    scores = logits[:, -1] / 0.7
+    top_values, top_ids = torch.topk(scores, 20, dim=-1)
+    probs = torch.softmax(top_values.float(), dim=-1)
+    pick = torch.multinomial(probs, 1)
+    return top_ids.gather(1, pick)
+
+
+
 def batch_worker():
     while True:
         batch = [batch_queue.get()]
@@ -31,11 +40,38 @@ def batch_worker():
         try:
             texts = [x["text"] for x in batch]
             inputs = tokenizer(texts, return_tensors="pt", padding=True).to(model.device)
-            output = model.generate(**inputs, max_new_tokens=max(x["max_tokens"] for x in batch))
-            start = inputs["input_ids"].shape[1]
+            collected = {i: [] for i in range(len(batch))}
+            active = list(range(len(batch)))
+            with torch.no_grad():
+                o = model(**inputs, use_cache=True)
+                past = o.past_key_values
+                mask = inputs["attention_mask"]
+                nt = sample_next(o.logits)
+                del o
+                for step in range(max(x["max_tokens"] for x in batch)):
+                    keep = []
+                    for row, uid in enumerate(active):
+                        token_id = nt[row, 0].item()
+                        collected[uid].append(token_id)
+                        if token_id not in model.generation_config.eos_token_id and len(collected[uid]) < batch[uid]["max_tokens"]:
+                            keep.append(row)
+                    if not keep:
+                        break
+                    if len(keep) < len(active):
+                        idx = torch.tensor(keep)
+                        past.batch_select_indices(idx)
+                        mask = mask[idx.to(mask.device)]
+                        nt = nt[idx.to(nt.device)]
+                        active = [active[r] for r in keep]
+                    mask = torch.cat([mask, torch.ones_like(nt)], dim=1)
+                    pos = mask.sum(1, keepdim=True) - 1
+                    o = model(input_ids=nt, attention_mask=mask, position_ids=pos,
+                              past_key_values=past, use_cache=True)
+                    past = o.past_key_values
+                    nt = sample_next(o.logits)
+                    del o
             for i, item in enumerate(batch):
-                tokens = output[i][start:start + item["max_tokens"]]
-                item["result"] = tokenizer.decode(tokens, skip_special_tokens=True)
+                item["result"] = tokenizer.decode(collected[i], skip_special_tokens=True)
         except Exception as e:
             for item in batch:
                 item["result"] = f"Error: {e}"
